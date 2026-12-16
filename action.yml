@@ -25,8 +25,11 @@ inputs:
     description: Folder for the results.
     default: xbomly-out
   artifact-name:
-    description: Name of the uploaded artifact. Empty skips the upload.
+    description: Name of the uploaded artifact (its content follows the evidence input). Empty skips the upload.
     default: xbomly-bom
+  evidence:
+    description: What the job summary and the uploaded artifact contain. "external" (default) is the copy that is safe for anyone who can see the run - algorithm names, statuses and counts, with no file paths, line numbers, code, certificate subjects, hosts or owners. "internal" is the full evidence, which quotes your source code; choose it only when everyone who can open the workflow run may see that.
+    default: external
   args:
     description: Extra arguments for `xbomly scan`.
     default: ""
@@ -39,8 +42,11 @@ inputs:
 
 outputs:
   output:
-    description: Folder holding cbom.cdx.json, aibom.cdx.json, hbom.cdx.json, summary.md and findings.json.
+    description: Folder on the runner holding the full results (internal evidence) for later steps of the same job - cbom.cdx.json, aibom.cdx.json, hbom.cdx.json, summary.md and findings.json.
     value: ${{ inputs.output }}
+  shared:
+    description: Folder holding what was put in the job summary and the artifact.
+    value: ${{ steps.share.outputs.dir }}
 
 runs:
   using: composite
@@ -63,9 +69,12 @@ runs:
         IN_SBOM: ${{ inputs.sbom }}
         IN_OUT: ${{ inputs.output }}
         IN_ARGS: ${{ inputs.args }}
+        IN_EVIDENCE: ${{ inputs.evidence }}
       run: |
         set -o pipefail
         cmd=(xbomly scan "$IN_PATH" -r "$IN_RULES" -o "$IN_OUT" --no-color)
+        # the job log is as visible as the summary: the scan's own printout names files, so it is internal only
+        [ "$IN_EVIDENCE" = "internal" ] || cmd+=(-q)
         [ "$IN_SBOM" = "true" ] || cmd+=(--no-sbom)
         [ -z "$IN_FAIL" ] || cmd+=(--fail-on "$IN_FAIL")
         # shellcheck disable=SC2206
@@ -74,7 +83,6 @@ runs:
         "${cmd[@]}"
         code=$?
         set -e
-        [ -f "$IN_OUT/summary.md" ] && cat "$IN_OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
         echo "code=$code" >> "$GITHUB_OUTPUT"
     - name: Diff against the base
       id: diff
@@ -86,6 +94,7 @@ runs:
         IN_RULES: ${{ inputs.rules }}
         IN_OUT: ${{ inputs.output }}
         IN_NEW: ${{ inputs.fail-on-new }}
+        IN_EVIDENCE: ${{ inputs.evidence }}
       run: |
         set -o pipefail
         base_dir="$RUNNER_TEMP/xbomly-base"
@@ -95,18 +104,49 @@ runs:
         cmd=(xbomly diff "$RUNNER_TEMP/xbomly-base-out" "$IN_OUT")
         [ -z "$IN_NEW" ] || cmd+=(--fail-on-new "$IN_NEW")
         set +e
-        "${cmd[@]}"
+        if [ "$IN_EVIDENCE" = "internal" ]; then "${cmd[@]}"; else "${cmd[@]}" >/dev/null; fi
         code=$?
         set -e
         git worktree remove --force "$base_dir" || true
-        [ -f "$IN_OUT/diff.md" ] && cat "$IN_OUT/diff.md" >> "$GITHUB_STEP_SUMMARY"
         echo "code=$code" >> "$GITHUB_OUTPUT"
+    # A job summary and an artifact can be read by everyone who can open the run. By default they get the external
+    # copy only. If that copy cannot be made, nothing is shared: the step never falls back to the internal files.
+    - name: Prepare what is shared
+      id: share
+      if: always()
+      shell: bash
+      env:
+        IN_OUT: ${{ inputs.output }}
+        IN_EVIDENCE: ${{ inputs.evidence }}
+      run: |
+        [ -f "$IN_OUT/findings.json" ] || { echo "::notice::No scan results, so nothing is shared."; exit 0; }
+        if [ "$IN_EVIDENCE" = "internal" ]; then
+          echo "::warning::evidence is set to internal. The job summary and the artifact quote source code and name files."
+          cat "$IN_OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          [ -f "$IN_OUT/diff.md" ] && cat "$IN_OUT/diff.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "dir=$IN_OUT" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "$IN_EVIDENCE" != "external" ]; then
+          echo "::error::evidence must be external or internal."; exit 2
+        fi
+        share="$RUNNER_TEMP/xbomly-external"
+        rm -rf "$share"
+        if xbomly export "$IN_OUT" --profile external --to "$share" -q && [ -f "$share/summary.md" ]; then
+          [ -f "$IN_OUT/diff-external.md" ] && cp "$IN_OUT/diff-external.md" "$share/diff.md"
+          cat "$share/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          [ -f "$share/diff.md" ] && cat "$share/diff.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "dir=$share" >> "$GITHUB_OUTPUT"
+        else
+          rm -rf "$share"
+          echo "::warning::This Xbomly version cannot make the external copy (needs 1.7.0 or newer), so no summary or artifact was shared. Update, or set evidence to internal if everyone who can open this run may see source code."
+        fi
     - name: Upload the BOM files
-      if: always() && inputs.artifact-name != ''
+      if: always() && inputs.artifact-name != '' && steps.share.outputs.dir != ''
       uses: actions/upload-artifact@v4
       with:
         name: ${{ inputs.artifact-name }}
-        path: ${{ inputs.output }}
+        path: ${{ steps.share.outputs.dir }}
         if-no-files-found: warn
     - name: Result
       shell: bash

@@ -2,8 +2,15 @@
 
 A GitHub Action that runs [Xbomly](https://xbomly.com) on your repository: it inventories the cryptography in your
 code, configuration, keys, certificates and dependencies, and writes CycloneDX 1.6 CBOM, SBOM, AI BOM and hardware
-BOM files. The files are uploaded as a build artifact and the readable report goes in the job summary. The scan runs
+BOM files. A summary goes in the job summary and the files are uploaded as a build artifact. The scan runs
 on the GitHub runner; nothing is sent to Xbomly.
+
+**What is shared by default.** Everyone who can open a workflow run can read its summary and download its
+artifacts. So both hold the *external* copy only: algorithm names, statuses and counts, with no file paths, line
+numbers, source code, certificate subjects, hosts or owners. The full results stay on the runner for later steps
+of the job (the `output` folder). To put the full evidence in the summary and the artifact, set
+`evidence: internal`; do that only where everyone who can open the run may see your source code. Needs Xbomly
+1.7.0 or newer: with an older pinned version nothing is shared, rather than sharing the internal files.
 
 ## Use
 
@@ -55,6 +62,7 @@ Needs Xbomly 1.2.0 or later.
 | `sbom` | `true` | Also build the software list (SBOM) with Syft |
 | `version` | latest | Xbomly version from PyPI |
 | `output` | `xbomly-out` | Folder for the results |
+| `evidence` | `external` | What the job summary and the artifact contain. `external`: algorithm names, statuses and counts, with no file paths, lines, code, certificate subjects, hosts or owners. `internal`: the full evidence, which quotes your source code |
 | `artifact-name` | `xbomly-bom` | Name of the uploaded artifact; empty skips the upload |
 | `args` | empty | Extra arguments for `xbomly scan` |
 | `diff-base` | empty | Git ref or commit to compare against; writes `diff.md` and `diff.json` |
