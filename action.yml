@@ -37,8 +37,11 @@ inputs:
     description: Git ref or commit to compare against, such as the pull request's base (github.event.pull_request.base.sha). Empty skips the diff.
     default: ""
   fail-on-new:
-    description: With diff-base, fail if the change adds crypto this bad (broken or quantum-vulnerable). Empty never fails.
+    description: With diff-base, fail if the change adds crypto this bad, or weakens an existing use to it (broken or quantum-vulnerable). Empty never fails.
     default: ""
+  on-review:
+    description: With diff-base, what the job does when the comparison ends in "Review required" (Xbomly could not settle part of the change, for example at-risk crypto in a file the change edited, renamed or moved). warn (default) lets the job continue with a warning; fail stops it. The outcome itself is never changed - it is written as Review required in the summary, in diff.json and in the outcome output either way. A Fail, an error and a scan that could not be compared always stop the job.
+    default: warn
 
 outputs:
   output:
@@ -47,6 +50,27 @@ outputs:
   shared:
     description: Folder holding what was put in the job summary and the artifact.
     value: ${{ steps.share.outputs.dir }}
+  outcome:
+    description: The comparison's outcome as Xbomly wrote it - pass, fail, review-required or not-assessed. "unknown" when the installed Xbomly version reports none (before 1.9.0), "error" when the comparison could not be made, empty without diff-base. Use it to apply your own policy in a later step.
+    value: ${{ steps.verdict.outputs.outcome }}
+  qualified:
+    description: true when the outcome is a pass with stated qualifications (for example at-risk crypto no longer detected, or scans that are not fully comparable).
+    value: ${{ steps.verdict.outputs.qualified }}
+  enforcement:
+    description: advisory (on-review warn) or strict (on-review fail).
+    value: ${{ steps.verdict.outputs.enforcement }}
+  new:
+    description: Number of new at-risk places in the comparison.
+    value: ${{ steps.verdict.outputs.new }}
+  weakened:
+    description: Number of existing places that became weaker.
+    value: ${{ steps.verdict.outputs.weakened }}
+  review:
+    description: Number of places that need a person.
+    value: ${{ steps.verdict.outputs.review }}
+  no-longer-detected:
+    description: Number of at-risk places no longer detected (not proof of removal).
+    value: ${{ steps.verdict.outputs.gone }}
 
 runs:
   using: composite
@@ -72,6 +96,8 @@ runs:
         IN_EVIDENCE: ${{ inputs.evidence }}
       run: |
         set -o pipefail
+        # A comparison left in the output folder by an earlier run or by the repository is not this run's.
+        rm -f "$IN_OUT/diff.json" "$IN_OUT/diff.md" "$IN_OUT/diff-external.md"
         cmd=(xbomly scan "$IN_PATH" -r "$IN_RULES" -o "$IN_OUT" --no-color)
         # the job log is as visible as the summary: the scan's own printout names files, so it is internal only
         [ "$IN_EVIDENCE" = "internal" ] || cmd+=(-q)
@@ -94,21 +120,127 @@ runs:
         IN_RULES: ${{ inputs.rules }}
         IN_OUT: ${{ inputs.output }}
         IN_NEW: ${{ inputs.fail-on-new }}
+        IN_SBOM: ${{ inputs.sbom }}
+        IN_ARGS: ${{ inputs.args }}
         IN_EVIDENCE: ${{ inputs.evidence }}
       run: |
         set -o pipefail
+        # Anything that goes wrong here leaves code=2: the comparison was asked for and could not be made.
+        echo "code=2" >> "$GITHUB_OUTPUT"
+        [ -f "$IN_OUT/findings.json" ] || { echo "::error::The scan wrote no results, so there is nothing to compare."; exit 0; }
         base_dir="$RUNNER_TEMP/xbomly-base"
+        base_out="$RUNNER_TEMP/xbomly-base-out"
+        rm -rf "$base_out"
         git fetch --no-tags --depth=1 origin "$IN_BASE" 2>/dev/null || true
-        git worktree add --detach "$base_dir" "$IN_BASE" >/dev/null 2>&1 || git worktree add --detach "$base_dir" FETCH_HEAD
-        xbomly scan "$base_dir/$IN_PATH" -r "$IN_RULES" -o "$RUNNER_TEMP/xbomly-base-out" --no-sbom -q
-        cmd=(xbomly diff "$RUNNER_TEMP/xbomly-base-out" "$IN_OUT")
+        git worktree add --detach "$base_dir" "$IN_BASE" >/dev/null 2>&1 || git worktree add --detach "$base_dir" FETCH_HEAD >/dev/null 2>&1 \
+          || { echo "::error::The base commit ($IN_BASE) could not be checked out, so the comparison was not made."; exit 0; }
+        # The base is scanned as the change was: same name, rule packs, software list setting and extra arguments.
+        name="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("target") or "")' "$IN_OUT/findings.json")"
+        base=(xbomly scan "$base_dir/$IN_PATH" -r "$IN_RULES" -o "$base_out" -q --no-color)
+        [ -z "$name" ] || base+=(--name "$name")
+        [ "$IN_SBOM" = "true" ] || base+=(--no-sbom)
+        # The change's scan left its own output folder out by name. The base has no such folder: give it one, left
+        # out the same way, so the two scans do not differ in what they skipped.
+        outname="$(basename "$IN_OUT")"
+        if [ -d "$IN_PATH/$outname" ] && [ -d "$base_dir/$IN_PATH" ]; then
+          mkdir -p "$base_dir/$IN_PATH/$outname"
+          base+=(--exclude "$outname")
+        fi
+        # shellcheck disable=SC2206
+        [ -z "$IN_ARGS" ] || base+=($IN_ARGS)
+        set +e
+        "${base[@]}"
+        scanned=$?
+        set -e
+        if [ "$scanned" != "0" ] && [ "$scanned" != "1" ]; then
+          git worktree remove --force "$base_dir" || true
+          echo "::error::The scan of the base commit failed (exit code $scanned), so the comparison was not made."; exit 0
+        fi
+        # The action decides what Review required does to the job; Xbomly's own exit code is read as it is.
+        cmd=(xbomly diff "$base_out" "$IN_OUT")
         [ -z "$IN_NEW" ] || cmd+=(--fail-on-new "$IN_NEW")
+        rm -f "$IN_OUT/diff.json" "$IN_OUT/diff.md" "$IN_OUT/diff-external.md"
         set +e
         if [ "$IN_EVIDENCE" = "internal" ]; then "${cmd[@]}"; else "${cmd[@]}" >/dev/null; fi
         code=$?
         set -e
         git worktree remove --force "$base_dir" || true
         echo "code=$code" >> "$GITHUB_OUTPUT"
+    # What the comparison concluded, read from diff.json as Xbomly wrote it: nothing here changes an outcome.
+    # Counts, the outcome and fixed text only, so it is safe in a job summary whatever the evidence setting.
+    - name: Comparison result
+      id: verdict
+      if: always() && inputs.diff-base != ''
+      shell: bash
+      env:
+        IN_OUT: ${{ inputs.output }}
+        IN_NEW: ${{ inputs.fail-on-new }}
+        IN_REVIEW: ${{ inputs.on-review }}
+        IN_EVIDENCE: ${{ inputs.evidence }}
+        SCAN: ${{ steps.scan.outputs.code }}
+        DIFF: ${{ steps.diff.outputs.code }}
+      run: |
+        python - <<'PY'
+        import json, os, pathlib
+        code = os.environ.get("DIFF") or "2"
+        level, mode = os.environ.get("IN_NEW", ""), os.environ.get("IN_REVIEW", "")
+        enforcement = {"warn": "advisory", "fail": "strict"}.get(mode, "invalid")
+        d = {}
+        if code in ("0", "1", "3"):
+            try:
+                d = json.loads((pathlib.Path(os.environ["IN_OUT"]) / "diff.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                code = "2"
+        a = d.get("assessment") if isinstance(d.get("assessment"), dict) else None
+        if code not in ("0", "1", "3"):
+            outcome = "error"
+        elif a and a.get("outcome") in ("pass", "fail", "review-required", "not-assessed"):
+            outcome = a["outcome"]
+        else:  # an Xbomly version before 1.9.0 reports no outcome: only its exit code is known
+            outcome = "fail" if code == "1" else "unknown"
+        if {"0": ("pass", "not-assessed", "unknown", "review-required"), "1": ("fail", "review-required"), "3": ("review-required",)}.get(code, ("error",)).count(outcome) == 0:
+            outcome = "error"  # the file and the exit code disagree: not a result to act on
+        qualified = bool(a and a.get("qualified")) and outcome == "pass"
+        n = lambda key: sum(r.get("count", 1) for r in d.get(key) or [] if r.get("class", "") != "other")
+        new, weak, review = n("added"), len(d.get("weakened") or []), len(d.get("review_required") or [])
+        gone = sum(r.get("count", 1) for r in d.get("removed") or [] if r.get("class", "") != "other")
+        label = {"pass": "Pass, qualified" if qualified else "Pass", "fail": "Fail", "review-required": "Review required",
+                 "not-assessed": "Not assessed", "unknown": "Not reported by this Xbomly version (needs 1.9.0)",
+                 "error": "The comparison could not be made"}[outcome]
+        scan = os.environ.get("SCAN") or "none"
+        if enforcement == "invalid":
+            job = "stopped: on-review must be warn or fail"
+        elif os.environ.get("IN_EVIDENCE") not in ("external", "internal"):
+            job = "stopped: evidence must be external or internal"
+        elif scan != "0":
+            job = "stopped by the scan: " + ("issues at or above fail-on" if scan == "1" else "it did not finish")
+        elif outcome in ("fail", "error"):
+            job = "stopped"
+        elif outcome == "review-required":
+            job = "stopped (strict)" if enforcement == "strict" else "continues with a warning (advisory)"
+        elif outcome == "not-assessed" and level:
+            job = "stopped: the level asked for was not judged"
+        else:
+            job = "continues"
+        lines = ["## Xbomly comparison", "", "| | |", "| --- | --- |", f"| Outcome | **{label}** |",
+                 f"| Level that fails (`fail-on-new`) | {level or 'none set: nothing is judged'} |",
+                 "| Review required (`on-review`) | " + {"strict": "strict: stops the job", "advisory": "advisory: warns, the job continues"}.get(
+                     enforcement, "not a valid value") + " |",
+                 f"| This job | {job} |", f"| New at-risk places | {new} |", f"| Weakened | {weak} |",
+                 f"| Need a person | {review} |", f"| At-risk places no longer detected (not proof of removal) | {gone} |"]
+        if a and a.get("reasons"):
+            lines += ["", "Why: " + "; ".join(str(r) for r in a["reasons"]) + "."]
+        notes = (d.get("comparability") or {}).get("notes") or []
+        limits = d.get("limitations") or []
+        if notes or limits:
+            lines += ["", "<details><summary>Limits of this comparison</summary>", ""] + [f"- {x}" for x in notes + limits] + ["", "</details>"]
+        lines += ["", "A job that continues is not a clean result: the outcome above is what Xbomly concluded.", ""]
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write(f"outcome={outcome}\nqualified={'true' if qualified else 'false'}\nenforcement={enforcement}\n"
+                     f"new={new}\nweakened={weak}\nreview={review}\ngone={gone}\n")
+        PY
     # A job summary and an artifact can be read by everyone who can open the run. By default they get the external
     # copy only. If that copy cannot be made, nothing is shared: the step never falls back to the internal files.
     - name: Prepare what is shared
@@ -148,13 +280,50 @@ runs:
         name: ${{ inputs.artifact-name }}
         path: ${{ steps.share.outputs.dir }}
         if-no-files-found: warn
+    # The scan's result and the comparison's result are enforced separately: a review that only warns never
+    # hides a failed scan, a failed comparison or an error.
     - name: Result
+      if: always()
       shell: bash
       env:
         CODE: ${{ steps.scan.outputs.code }}
-        DIFF: ${{ steps.diff.outputs.code }}
+        ASKED: ${{ inputs.diff-base }}
+        OUTCOME: ${{ steps.verdict.outputs.outcome }}
+        QUALIFIED: ${{ steps.verdict.outputs.qualified }}
+        ENFORCEMENT: ${{ steps.verdict.outputs.enforcement }}
+        LEVEL: ${{ inputs.fail-on-new }}
       run: |
-        if [ "$CODE" = "1" ]; then echo "::error::Xbomly found issues at or above the fail-on severity. See the job summary."; fi
-        if [ "$DIFF" = "1" ]; then echo "::error::This change adds crypto at or above the fail-on-new level. See the diff in the job summary."; fi
-        [ "${DIFF:-0}" = "0" ] || exit "$DIFF"
-        exit "$CODE"
+        stop=0
+        case "${CODE:-missing}" in
+          0) ;;
+          1) echo "::error::Xbomly found issues at or above the fail-on severity. See the job summary."; stop=1 ;;
+          *) echo "::error::The Xbomly scan did not finish (exit code ${CODE:-none})."; stop=1 ;;
+        esac
+        if [ -n "$ASKED" ]; then
+          if [ "$ENFORCEMENT" != "advisory" ] && [ "$ENFORCEMENT" != "strict" ]; then
+            echo "::error::on-review must be warn or fail."; stop=1
+          fi
+          case "$OUTCOME" in
+            pass)
+              [ "$QUALIFIED" != "true" ] || echo "::notice::Xbomly comparison: Pass, qualified. The qualifications are in the job summary." ;;
+            fail)
+              echo "::error::Xbomly comparison: Fail. This change adds crypto at or above the fail-on-new level, or weakens an existing use to it. See the job summary."; stop=1 ;;
+            review-required)
+              if [ "$ENFORCEMENT" = "strict" ]; then
+                echo "::error::Xbomly comparison: Review required, and on-review is fail. See the job summary."; stop=1
+              else
+                echo "::warning::Xbomly comparison: REVIEW REQUIRED. Xbomly could not settle part of this change, so this is not a clean result. The job continues because on-review is warn; set on-review: fail to stop it. See the job summary."
+              fi ;;
+            not-assessed)
+              if [ -n "$LEVEL" ]; then
+                echo "::error::Xbomly comparison: Not assessed, although fail-on-new is set. See the job summary."; stop=1
+              else
+                echo "::notice::Xbomly comparison: Not assessed. Set fail-on-new to have the change judged."
+              fi ;;
+            unknown)
+              echo "::notice::This Xbomly version reports no comparison outcome (needs 1.9.0). Nothing at or above fail-on-new was added." ;;
+            *)
+              echo "::error::The Xbomly comparison could not be made, so the change was not assessed."; stop=1 ;;
+          esac
+        fi
+        exit "$stop"
