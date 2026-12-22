@@ -264,14 +264,24 @@ runs:
         fi
         share="$RUNNER_TEMP/xbomly-external"
         rm -rf "$share"
-        if xbomly export "$IN_OUT" --profile external --to "$share" -q && [ -f "$share/summary.md" ]; then
+        if ! xbomly export --help > /dev/null 2>&1; then
+          echo "::warning::This Xbomly version cannot make the external copy (needs 1.7.0 or newer), so no summary or artifact was shared. Update, or set evidence to internal if everyone who can open this run may see source code."
+          exit 0
+        fi
+        set +e
+        why=$(xbomly export "$IN_OUT" --profile external --to "$share" -q 2>&1)
+        made=$?
+        set -e
+        if [ "$made" -eq 0 ] && [ -f "$share/summary.md" ]; then
           [ -f "$IN_OUT/diff-external.md" ] && cp "$IN_OUT/diff-external.md" "$share/diff.md"
           cat "$share/summary.md" >> "$GITHUB_STEP_SUMMARY"
           [ -f "$share/diff.md" ] && cat "$share/diff.md" >> "$GITHUB_STEP_SUMMARY"
           echo "dir=$share" >> "$GITHUB_OUTPUT"
         else
+          # Nothing is shared, and the job is not left to look as if the evidence step worked.
           rm -rf "$share"
-          echo "::warning::This Xbomly version cannot make the external copy (needs 1.7.0 or newer), so no summary or artifact was shared. Update, or set evidence to internal if everyone who can open this run may see source code."
+          echo "::error::The external copy of the results could not be made (exit code $made), so no summary or artifact was shared: ${why//$'\n'/ }"
+          echo "failed=true" >> "$GITHUB_OUTPUT"
         fi
     - name: Upload the BOM files
       if: always() && inputs.artifact-name != '' && steps.share.outputs.dir != ''
@@ -292,8 +302,12 @@ runs:
         QUALIFIED: ${{ steps.verdict.outputs.qualified }}
         ENFORCEMENT: ${{ steps.verdict.outputs.enforcement }}
         LEVEL: ${{ inputs.fail-on-new }}
+        SHARE_FAILED: ${{ steps.share.outputs.failed }}
       run: |
         stop=0
+        if [ "$SHARE_FAILED" = "true" ]; then
+          echo "::error::The evidence could not be exported. See the step \"Prepare what is shared\"."; stop=1
+        fi
         case "${CODE:-missing}" in
           0) ;;
           1) echo "::error::Xbomly found issues at or above the fail-on severity. See the job summary."; stop=1 ;;
